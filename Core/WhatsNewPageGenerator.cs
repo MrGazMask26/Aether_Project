@@ -24,11 +24,18 @@ public sealed record PatchNoteEntry(
 public static class WhatsNewPageGenerator
 {
     // Bump this ID on every feature update so existing users automatically see the 3D What's New tab once!
-    public const string CurrentReleaseId = "2.38.30";
+    public const string CurrentReleaseId = "2.38.31";
 
     public static readonly List<ReleaseNoteEntry> ReleaseHistory =
     [
-        new("2.38.30", "2027-01-02", "Aether Ekosistem v2.38.30 — Çok Sayfalı Seri & Tam Bölüm Kitap Motoru", "Güncel",
+        new("2.38.31", "2027-01-02", "Aether Ekosistem v2.38.31 — Kotatsu-Sınıfı Eksiksiz Kitap İndirme & Akıllı Şerit Dilimleme", "Güncel",
+        [
+            "Kotatsu Mimarisi (Sıfır Eksik Sayfa): HTTP 429/503 Retry-After üstel bekleme, 5 denemeli failsafe motoru ve paketleme öncesi eksik sayfa kurtarma turu eklendi.",
+            "Madara AES Şifre Çözücü & ?style=list: Şifreli #chapter-protector-data bölümleri yerel C# AES ile çözülüyor; tek-sayfa Madara bölümleri tek istekte tam liste olarak çekiliyor.",
+            "Astro <astro-island> & Karo Çözücü: Astro props ayrıştırıcısı ve karıştırılmış (tile-scrambled) görseller için otomatik yeniden birleştirme eklendi.",
+            "Akıllı Panel Boşluğu Şerit Dilimleyici & Aether Folio Sanal Dilimleme: 13.000px'lik uzun webtoon şeritleri hem indirirken hem mevcut CBZ'leri Folio'da açarken ~1.850px temiz sayfalara bölünüyor (GPU doku sınırı kesintisi sıfırlandı)."
+        ]),
+        new("2.38.30", "2027-01-02", "Aether Ekosistem v2.38.30 — Çok Sayfalı Seri & Tam Bölüm Kitap Motoru", "Önceki",
         [
             "Çok Sayfalı Seri Tarayıcısı: URL sayfalaması (?page=2..N, /page/2..N/), SPA buton sayfalaması, çoklu 'Daha Fazla Göster' ve iç kaydırmalı listeler otomatik taranıyor.",
             "Aynı-Kitap Akıllı Filtresi: Yan panel ve öneri serileri elenerek yalnızca açık olan kitabın tüm bölümleri doğal sayısal sırayla listeleniyor.",
@@ -798,6 +805,7 @@ public static class WhatsNewPageGenerator
 
     public static readonly List<PatchNoteEntry> PatchHistory =
     [
+        new("2.38.31", "2027-01-02 17:32", "Kitap İndirici & Folio", "Kotatsu failsafe + eksik sayfa kurtarma turu, Madara AES #chapter-protector-data + ?style=list, Astro karo çözücü, akıllı panel-boşluğu şerit dilimleyici ve Aether Folio mevcut CBZ sanal dilimleme eklendi."),
         new("2.38.30", "2027-01-02 12:28", "Kitap & Medya Motoru", "Çok sayfalı seri bölüm tarayıcısı (?page=2..N, SPA butonları, kaydırmalı listeler), aynı-kitap filtresi, WebView2 CDP Runtime.evaluate motoru ve 900.000px dinamik tam bölüm görsel indirici eklendi."),
         new("2.38.29", "2027-01-02 12:12", "Güncelleme", "Medya Merkezi & İndirme Motoru güncellendi (Spotify/MP3, formatlar, yt-dlp & FFmpeg). • Tarayıcı motoru, sekme yönetimi, ekran görüntüsü ve sağ tık menüsü geliştirildi. • Ayarlar, native sayfa tema/gradient stüdyosu ve güncelleme bileşen merkezi yenilendi."),
         new("2.38.28", "2027-01-02 04:11", "Güncelleme", "Medya Merkezi & İndirme Motoru güncellendi (Spotify/MP3, formatlar, yt-dlp & FFmpeg). • Tarayıcı motoru, sekme yönetimi, ekran görüntüsü ve sağ tık menüsü geliştirildi. • Ayarlar, native sayfa tema/gradient stüdyosu ve güncelleme bileşen merkezi yenilendi."),

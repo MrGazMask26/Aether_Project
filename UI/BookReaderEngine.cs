@@ -162,6 +162,9 @@ public sealed class BookPageViewModel : INotifyPropertyChanged
         SourceKey = sourceKey;
         EntryName = entryName;
         _displayWidth = displayWidth;
+        // Pre-seed exact aspect ratio for virtual mega-strip slices (#slice:y:h:w) so scrollbar never jumps!
+        if (BookReaderEngine.TryParseVirtualSlice(entryName, out _, out _, out int sh, out int sw) && sw > 0 && sh > 0)
+            _aspectRatio = (double)sh / sw;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -187,6 +190,7 @@ public sealed class BookChapterSession : IDisposable
     private readonly ConcurrentDictionary<int, BitmapImage> _decoded = new();
     private readonly ConcurrentDictionary<int, BitmapImage> _thumbCache = new();
     private readonly ConcurrentDictionary<int, long> _lastTouch = new();
+    private readonly ConcurrentDictionary<string, BitmapSource> _megaParentCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _ioLock = new(1, 1);
     private ZipArchive? _zip;
     private PdfDocument? _pdfDoc;
@@ -232,6 +236,22 @@ public sealed class BookChapterSession : IDisposable
         if (_disposed || pageIndex < 0 || pageIndex >= PageEntries.Count) return null;
         if (TryGetCached(pageIndex, out var cached)) return cached;
 
+        var entry = PageEntries[pageIndex];
+        bool isSlice = BookReaderEngine.TryParseVirtualSlice(entry, out var realEntry, out int sliceY, out int sliceH, out _);
+
+        // Fast path for virtual mega-strip slices: reuse cached decoded parent strip in RAM (0 ZIP I/O!)
+        if (isSlice && _megaParentCache.TryGetValue(realEntry, out var cachedParent))
+        {
+            var slicedBmp = BookReaderEngine.CropStripToFrozenBitmapImage(cachedParent, sliceY, sliceH);
+            if (slicedBmp != null)
+            {
+                _decoded[pageIndex] = slicedBmp;
+                _lastTouch[pageIndex] = Environment.TickCount64;
+                TrimCacheIfNeeded(keepAround: pageIndex);
+                return slicedBmp;
+            }
+        }
+
         byte[]? rawBytes = null;
         bool lockTaken = false;
         try
@@ -241,7 +261,6 @@ public sealed class BookChapterSession : IDisposable
             if (_disposed) return null;
             if (TryGetCached(pageIndex, out cached)) return cached;
 
-            var entry = PageEntries[pageIndex];
             if (IsPdf && _pdfDoc != null)
             {
                 using var page = _pdfDoc.GetPage((uint)pageIndex);
@@ -264,7 +283,7 @@ public sealed class BookChapterSession : IDisposable
             {
                 if (_disposed) return null;
                 _zip ??= ZipFile.OpenRead(SourcePath);
-                var ze = _zip.GetEntry(entry);
+                var ze = _zip.GetEntry(realEntry);
                 if (ze != null)
                 {
                     using var s = ze.Open();
@@ -273,9 +292,9 @@ public sealed class BookChapterSession : IDisposable
                     rawBytes = ms.ToArray();
                 }
             }
-            else if (IsDirectory && File.Exists(entry))
+            else if (IsDirectory && File.Exists(realEntry))
             {
-                rawBytes = await File.ReadAllBytesAsync(entry, ct).ConfigureAwait(false);
+                rawBytes = await File.ReadAllBytesAsync(realEntry, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { throw; }
@@ -296,7 +315,19 @@ public sealed class BookChapterSession : IDisposable
 
         if (rawBytes == null || rawBytes.Length == 0 || ct.IsCancellationRequested || _disposed) return null;
 
-        var decoded = BookReaderEngine.DecodeFrozenBitmap(rawBytes, autoCrop: AutoCropMargins);
+        BitmapImage? decoded;
+        if (isSlice)
+        {
+            var parentBmp = BookReaderEngine.DecodeFrozenBitmap(rawBytes, autoCrop: false);
+            if (parentBmp == null) return null;
+            if (_megaParentCache.Count >= 4) _megaParentCache.Clear();
+            _megaParentCache[realEntry] = parentBmp;
+            decoded = BookReaderEngine.CropStripToFrozenBitmapImage(parentBmp, sliceY, sliceH);
+        }
+        else
+        {
+            decoded = BookReaderEngine.DecodeFrozenBitmap(rawBytes, autoCrop: AutoCropMargins);
+        }
         if (decoded == null) return null;
 
         _decoded[pageIndex] = decoded;
@@ -310,6 +341,7 @@ public sealed class BookChapterSession : IDisposable
         _decoded.Clear();
         _thumbCache.Clear();
         _lastTouch.Clear();
+        _megaParentCache.Clear();
     }
 
     public async Task<BitmapImage?> GetOrDecodeThumbnailAsync(int pageIndex, CancellationToken ct)
@@ -328,6 +360,17 @@ public sealed class BookChapterSession : IDisposable
             if (_thumbCache.TryGetValue(pageIndex, out cachedThumb)) return cachedThumb;
 
             var entry = PageEntries[pageIndex];
+            bool isSlice = BookReaderEngine.TryParseVirtualSlice(entry, out var realEntry, out int sliceY, out int sliceH, out _);
+            if (isSlice && _megaParentCache.TryGetValue(realEntry, out var cachedParent))
+            {
+                var st = BookReaderEngine.CropStripToFrozenBitmapImage(cachedParent, sliceY, sliceH, decodePixelWidth: 170);
+                if (st != null)
+                {
+                    if (_thumbCache.Count > 45) _thumbCache.Clear();
+                    _thumbCache[pageIndex] = st;
+                    return st;
+                }
+            }
             if (IsPdf && _pdfDoc != null)
             {
                 using var page = _pdfDoc.GetPage((uint)pageIndex);
@@ -349,7 +392,7 @@ public sealed class BookChapterSession : IDisposable
             else if (IsArchive)
             {
                 _zip ??= ZipFile.OpenRead(SourcePath);
-                var ze = _zip.GetEntry(entry);
+                var ze = _zip.GetEntry(realEntry);
                 if (ze != null)
                 {
                     using var s = ze.Open();
@@ -358,9 +401,9 @@ public sealed class BookChapterSession : IDisposable
                     rawBytes = ms.ToArray();
                 }
             }
-            else if (IsDirectory && File.Exists(entry))
+            else if (IsDirectory && File.Exists(realEntry))
             {
-                rawBytes = await File.ReadAllBytesAsync(entry, ct).ConfigureAwait(false);
+                rawBytes = await File.ReadAllBytesAsync(realEntry, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { return null; }
@@ -379,7 +422,19 @@ public sealed class BookChapterSession : IDisposable
         }
 
         if (rawBytes == null || rawBytes.Length == 0 || ct.IsCancellationRequested || _disposed) return null;
-        var thumb = BookReaderEngine.DecodeFrozenBitmap(rawBytes, decodePixelWidth: 170, autoCrop: false);
+        BitmapImage? thumb;
+        if (BookReaderEngine.TryParseVirtualSlice(PageEntries[pageIndex], out var tReal, out int tY, out int tH, out _))
+        {
+            var parentBmp = BookReaderEngine.DecodeFrozenBitmap(rawBytes, autoCrop: false);
+            if (parentBmp == null) return null;
+            if (_megaParentCache.Count >= 4) _megaParentCache.Clear();
+            _megaParentCache[tReal] = parentBmp;
+            thumb = BookReaderEngine.CropStripToFrozenBitmapImage(parentBmp, tY, tH, decodePixelWidth: 170);
+        }
+        else
+        {
+            thumb = BookReaderEngine.DecodeFrozenBitmap(rawBytes, decodePixelWidth: 170, autoCrop: false);
+        }
         if (thumb == null) return null;
         if (_thumbCache.Count > 45) _thumbCache.Clear();
         _thumbCache[pageIndex] = thumb;
@@ -410,6 +465,7 @@ public sealed class BookChapterSession : IDisposable
         _decoded.Clear();
         _thumbCache.Clear();
         _lastTouch.Clear();
+        _megaParentCache.Clear();
         EpubImageBytes.Clear();
         bool taken = false;
         try
@@ -488,6 +544,126 @@ public static class BookReaderEngine
             }
         }
         return pa.Length.CompareTo(pb.Length);
+    }
+
+    public static bool TryParseVirtualSlice(string entry, out string realEntry, out int y, out int height, out int width)
+    {
+        realEntry = entry;
+        y = 0; height = 0; width = 0;
+        int idx = entry.LastIndexOf("#slice:", StringComparison.Ordinal);
+        if (idx <= 0) return false;
+        var parts = entry[(idx + 7)..].Split(':');
+        if (parts.Length >= 3 &&
+            int.TryParse(parts[0], out y) &&
+            int.TryParse(parts[1], out height) &&
+            int.TryParse(parts[2], out width) &&
+            height > 0 && width > 0)
+        {
+            realEntry = entry[..idx];
+            return true;
+        }
+        return false;
+    }
+
+    public static BitmapImage? CropStripToFrozenBitmapImage(BitmapSource parent, int y, int height, int decodePixelWidth = 0)
+    {
+        try
+        {
+            int safeY = Math.Clamp(y, 0, Math.Max(0, parent.PixelHeight - 1));
+            int safeH = Math.Clamp(height, 1, parent.PixelHeight - safeY);
+            var crop = new CroppedBitmap(parent, new Int32Rect(0, safeY, parent.PixelWidth, safeH));
+            var enc = new BmpBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(crop));
+            using var ms = new MemoryStream();
+            enc.Save(ms);
+            ms.Position = 0;
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            if (decodePixelWidth > 0) bmp.DecodePixelWidth = decodePixelWidth;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch { return null; }
+    }
+
+    private static bool TryPeekImageDimensions(Stream s, out int width, out int height)
+    {
+        width = 0; height = 0;
+        try
+        {
+            Span<byte> hdr = stackalloc byte[32];
+            int read = 0;
+            while (read < hdr.Length)
+            {
+                int n = s.Read(hdr[read..]);
+                if (n <= 0) break;
+                read += n;
+            }
+            if (read < 24) return false;
+
+            // PNG: 89 50 4E 47 ... IHDR
+            if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47 &&
+                hdr[12] == (byte)'I' && hdr[13] == (byte)'H' && hdr[14] == (byte)'D' && hdr[15] == (byte)'R')
+            {
+                width = (hdr[16] << 24) | (hdr[17] << 16) | (hdr[18] << 8) | hdr[19];
+                height = (hdr[20] << 24) | (hdr[21] << 16) | (hdr[22] << 8) | hdr[23];
+                return width > 0 && height > 0;
+            }
+
+            // WebP: RIFF....WEBP (VP8 / VP8L / VP8X)
+            if (read >= 30 && hdr[0] == (byte)'R' && hdr[1] == (byte)'I' && hdr[2] == (byte)'F' && hdr[3] == (byte)'F' &&
+                hdr[8] == (byte)'W' && hdr[9] == (byte)'E' && hdr[10] == (byte)'B' && hdr[11] == (byte)'P')
+            {
+                if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)' ' &&
+                    hdr[23] == 0x9D && hdr[24] == 0x01 && hdr[25] == 0x2A)
+                {
+                    width = (hdr[26] | (hdr[27] << 8)) & 0x3FFF;
+                    height = (hdr[28] | (hdr[29] << 8)) & 0x3FFF;
+                    return width > 0 && height > 0;
+                }
+                if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)'L' && hdr[20] == 0x2F)
+                {
+                    uint bits = (uint)(hdr[21] | (hdr[22] << 8) | (hdr[23] << 16) | (hdr[24] << 24));
+                    width = (int)(bits & 0x3FFF) + 1;
+                    height = (int)((bits >> 14) & 0x3FFF) + 1;
+                    return width > 0 && height > 0;
+                }
+                if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)'X')
+                {
+                    width = (hdr[24] | (hdr[25] << 8) | (hdr[26] << 16)) + 1;
+                    height = (hdr[27] | (hdr[28] << 8) | (hdr[29] << 16)) + 1;
+                    return width > 0 && height > 0;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static void ExpandEntryWithVirtualSlices(string entryKey, int w, int h, List<string> target)
+    {
+        // Auto-slice ultra-tall webtoon mega-strips (> 3200px tall) into safe ~1900px virtual pages
+        // so WPF Direct3D 9 never hits the 8192/16384px GPU texture limit and Single-Page mode stays readable!
+        if (w > 0 && h > 3200 && h > w * 3.0)
+        {
+            const int sliceH = 1900;
+            const int minTail = 520;
+            int y = 0;
+            while (y < h)
+            {
+                int rem = h - y;
+                int curH = rem <= sliceH + minTail ? rem : sliceH;
+                target.Add($"{entryKey}#slice:{y}:{curH}:{w}");
+                y += curH;
+            }
+        }
+        else
+        {
+            target.Add(entryKey);
+        }
     }
 
     public static BitmapImage? DecodeFrozenBitmap(byte[] data, int decodePixelWidth = 0, bool autoCrop = false)
@@ -707,12 +883,23 @@ public static class BookReaderEngine
                 if (ArchiveExts.Contains(ext))
                 {
                     using var zip = ZipFile.OpenRead(path);
-                    var entries = zip.Entries
+                    var rawEntries = zip.Entries
                         .Where(e => !string.IsNullOrEmpty(e.Name) && ImageExts.Contains(Path.GetExtension(e.Name)))
-                        .Select(e => e.FullName)
+                        .OrderBy(e => e.FullName, Comparer<string>.Create(CompareNatural))
                         .ToList();
-                    entries.Sort(CompareNatural);
-                    return new BookChapterSession(path, true, false, false, null, entries);
+                    var expanded = new List<string>(rawEntries.Count);
+                    foreach (var ze in rawEntries)
+                    {
+                        int w = 0, h = 0;
+                        try
+                        {
+                            using var zs = ze.Open();
+                            TryPeekImageDimensions(zs, out w, out h);
+                        }
+                        catch { }
+                        ExpandEntryWithVirtualSlices(ze.FullName, w, h, expanded);
+                    }
+                    return new BookChapterSession(path, true, false, false, null, expanded);
                 }
             }
             else if (Directory.Exists(path))
@@ -721,7 +908,19 @@ public static class BookReaderEngine
                     .Where(f => ImageExts.Contains(Path.GetExtension(f)))
                     .ToList();
                 files.Sort((a, b) => CompareNatural(Path.GetFileName(a), Path.GetFileName(b)));
-                return new BookChapterSession(path, false, true, false, null, files);
+                var expanded = new List<string>(files.Count);
+                foreach (var f in files)
+                {
+                    int w = 0, h = 0;
+                    try
+                    {
+                        using var fs = File.OpenRead(f);
+                        TryPeekImageDimensions(fs, out w, out h);
+                    }
+                    catch { }
+                    ExpandEntryWithVirtualSlices(f, w, h, expanded);
+                }
+                return new BookChapterSession(path, false, true, false, null, expanded);
             }
 
             return null;
